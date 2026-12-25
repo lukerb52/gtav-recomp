@@ -44,6 +44,16 @@ void Store32(uint8_t* base, uint32_t addr, int32_t value) {
   p[0] = uint8_t(uint32_t(value) >> 24), p[1] = uint8_t(value >> 16), p[2] = uint8_t(value >> 8);
   p[3] = uint8_t(value);
 }
+int32_t Load32(const uint8_t* base, uint32_t addr) {
+  const uint8_t* p = base + addr;
+  return int32_t(uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]);
+}
+
+// The game's own N and audio-sync byte, saved when the limit first leaves 30 and put back when it
+// returns to 30 (the menu switches it live): otherwise N stays 0 and "30" runs uncapped.
+bool g_overridden = false;
+int32_t g_saved_interval = 2;
+uint8_t g_saved_audio_sync = 0;
 
 #ifdef _WIN32
 // Windows rounds every host sleep (this limiter's and the guest's) up to the 15.6 ms system tick
@@ -91,8 +101,19 @@ REX_HOOK_RAW(sub_827B5878) {
   ApplyPowerThrottling();
   int32_t limit = REXCVAR_GET(gtav_fps_limit);
   if (limit == 30) {
+    if (g_overridden) {
+      Store32(base, kFrameIntervalVblanks, g_saved_interval);
+      base[kAudioSyncTimedOut] = g_saved_audio_sync;
+      g_overridden = false;
+    }
     __imp__sub_827B5878(ctx, base);
     return;
+  }
+  if (!g_overridden) {
+    const int32_t n = Load32(base, kFrameIntervalVblanks);
+    g_saved_interval = n > 0 ? n : 2;
+    g_saved_audio_sync = base[kAudioSyncTimedOut];
+    g_overridden = true;
   }
   Store32(base, kFrameIntervalVblanks, 0);
   if (REXCVAR_GET(gtav_audio_unsync)) base[kAudioSyncTimedOut] = 1;
