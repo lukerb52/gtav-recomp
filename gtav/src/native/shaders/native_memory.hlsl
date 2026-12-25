@@ -11,7 +11,7 @@ struct MemoryPush {
     uint64_t Address;    // destination buffer device address (written as two 32-bit words, low first)
     uint BppLog2;        // 2 or 3
     uint Mode;           // packing (bits 0-7) | endian << 8 | linear (not tiled) << 16
-    float Scale;         // texels of the texture per guest texel (render scale below 1)
+    float Scale;         // texels of the texture per guest texel (the render scale, 0.5-3)
 };
 
 [[vk::push_constant]] ConstantBuffer<MemoryPush> g_Push;

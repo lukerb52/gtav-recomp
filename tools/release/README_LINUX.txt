@@ -57,7 +57,9 @@ your discs.
 
 Game options go after "--". On a laptop with two GPUs, pick the dedicated one with
   ./gtav_launcher -- --vulkan_device=1
-Esc in game opens the settings menu (quality presets, frame rate limit, VSync, FPS counter).
+Esc in game opens the settings menu (quality presets, resolution, frame rate limit, VSync, FPS
+counter). Resolution goes from 50% to 300% of the console's 1280x720 ("Match window" fits your
+window); the frame rate limit offers 30 (the game's own), 60 to 240, uncapped or a custom rate.
 The game log is data/logs/gtav.log, the setup log data/logs/install.log.
 
 iPhone (experimental)

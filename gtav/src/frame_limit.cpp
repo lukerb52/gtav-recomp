@@ -6,6 +6,8 @@
 // and, unless 0 (uncapped), paces frames here to that rate instead. The game itself is not
 // the only limit: with the emulated GPU's vblank at 60 Hz (--vsync=true) other waits still
 // tie it to the display, so uncapped play also wants --vsync=false.
+// The limit is live: the settings menu (native/menu.cpp) offers the usual display rates up to
+// 240, a custom rate and uncapped.
 
 #include <rex/cvar.h>
 #include <rex/hook.h>
@@ -68,6 +70,20 @@ void ApplyPowerThrottling() {
 void ApplyPowerThrottling() {}
 #endif
 
+// Sleeps until `deadline`. Windows sleeps in whole timer ticks (1 ms here, and often a tick
+// late): at 120 fps and more that is a large part of a frame, and the uneven pacing shows on
+// variable-refresh displays, where a cap just under the refresh rate is the usual setting. The
+// last stretch is yielded away instead.
+void WaitUntil(std::chrono::steady_clock::time_point deadline) {
+#ifdef _WIN32
+  constexpr auto kSpin = std::chrono::microseconds(1500);
+  if (deadline - std::chrono::steady_clock::now() > kSpin) std::this_thread::sleep_until(deadline - kSpin);
+  while (std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+#else
+  std::this_thread::sleep_until(deadline);
+#endif
+}
+
 }  // namespace
 
 REX_EXTERN(__imp__sub_827B5878);
@@ -86,6 +102,6 @@ REX_HOOK_RAW(sub_827B5878) {
   static clock::time_point next = clock::now();
   auto period = std::chrono::nanoseconds(1000000000 / limit);
   auto now = clock::now();
-  if (next > now) std::this_thread::sleep_until(next);
+  if (next > now) WaitUntil(next);
   next = std::max(next + period, now);  // no catch-up after a long frame
 }

@@ -45,7 +45,9 @@ First run
 
 Later runs: opening GTAV.app starts the game directly. Hold Option while opening it to get the
 setup window again (for example after moving your discs, or to repair the install).
-Esc in game opens the settings menu (quality presets, frame rate limit, VSync, FPS counter).
+Esc in game opens the settings menu (quality presets, resolution, frame rate limit, VSync, FPS
+counter). Resolution goes from 50% to 300% of the console's 1280x720 ("Match window" fits your
+window); the frame rate limit offers 30 (the game's own), 60 to 240, uncapped or a custom rate.
 Keyboard: Space = A, Backspace = B, Return = Start, WASD = left stick, arrows = right stick.
 Logs: <game folder>/data/logs (gtav.log for the game, install.log for setup).
 

@@ -10,6 +10,7 @@
 #include "vertex_layout.h"
 #include "xenos_regs.h"
 #include "paths.h"
+#include "render_scale.h"
 #include "shader_compiler.h"
 
 #include "menu.h"
@@ -197,8 +198,10 @@ REXCVAR_DEFINE_BOOL(gtav_native_point_float32, GTAV_POINT_FLOAT32_DEFAULT, "GTAV
 #define GTAV_RENDER_SCALE_DEFAULT 1.0
 #endif
 REXCVAR_DEFINE_DOUBLE(gtav_native_render_scale, GTAV_RENDER_SCALE_DEFAULT, "GTAV",
-                      "Native renderer: render the full-width (1280) targets at this fraction of their size "
-                      "(0.5-1; read at start). Needs SPIR-V made with the pixel scale constant (make_spirv.sh)");
+                      "Native renderer (live): internal resolution as a multiple of the console's 1280x720: the "
+                      "full-width targets are rendered at this size (0.5-3, phones 0.5-1; 1.5 = 1920x1080, "
+                      "2 = 2560x1440, 3 = 3840x2160). Needs SPIR-V made with the pixel scale constant "
+                      "(xenosrecomp-gtav.patch)");
 REXCVAR_DEFINE_BOOL(gtav_native_zero_new_targets, true, "GTAV",
                     "Native renderer: new render targets and resolve destinations start zeroed (Adreno hands out "
                     "recycled memory: grey blocks where the game never writes)");
@@ -932,12 +935,12 @@ void DisplayTexel(const DecodedTexture& t, uint32_t x, uint32_t y, uint8_t rgb[3
 // (a frame or two); the persistent pipeline cache makes later runs near-instant either way.
 // --gtav_native_render_scale: pipelines drawing into scaled targets carry this spec bit (it also
 // keys them apart) and get spec constant 1 = 1 / scale, which the shaders' vPos is multiplied by.
+// The scale is the target's own (PipelineKey keys scales other than the start-up one apart).
 constexpr uint32_t kSpecScaled = 1u << 8;
-float g_pixel_scale_inv = 1.0f;
-uint32_t SpecConstants(uint32_t spec, RenderSpecConstant out[2]) {
+uint32_t SpecConstants(uint32_t spec, float pixel_scale, RenderSpecConstant out[2]) {
   out[0] = RenderSpecConstant(0, spec);
   if (!(spec & kSpecScaled)) return 1;
-  out[1] = RenderSpecConstant(1, std::bit_cast<uint32_t>(g_pixel_scale_inv));
+  out[1] = RenderSpecConstant(1, std::bit_cast<uint32_t>(1.0f / pixel_scale));
   return 2;
 }
 
@@ -1099,9 +1102,12 @@ class PipelineWarmer {
   // "GLP2": GLP1 files could hold pipelines recorded without their pixel shader; they are dropped.
   static constexpr uint32_t kMagic = 0x32504C47;
 
+  // Records hold no render scale: scaled ones are compiled for the start-up scale (`pixel_scale`),
+  // and the backend takes them only at that scale (Impl::ScaledPipelineKey).
   void Start(RenderDevice* device, const RenderPipelineLayout* layout, const RenderShader* gs,
-             std::filesystem::path file, std::string spirv_dir) {
+             std::filesystem::path file, std::string spirv_dir, float pixel_scale) {
     device_ = device, layout_ = layout, gs_ = gs, spirv_dir_ = std::move(spirv_dir);
+    pixel_scale_ = pixel_scale;
     std::error_code ec;
     std::filesystem::create_directories(file.parent_path(), ec);
     std::vector<uint8_t> data;
@@ -1251,8 +1257,11 @@ class PipelineWarmer {
         PipelineFields(io, desc, elements, slots, spec, has_gs);
       }
       std::unique_ptr<RenderPipeline> pipeline;
-      const RenderShader* vs = LoadShader(rec->vs, false);
-      const RenderShader* ps = LoadShader(rec->ps, true);
+      // At start-up scale 1 no target is scaled: records of scaled pipelines (earlier runs at another
+      // render scale) can never be taken, so they are not compiled.
+      const bool unused = pixel_scale_ == 1.0f && (spec.value & kSpecScaled);
+      const RenderShader* vs = unused ? nullptr : LoadShader(rec->vs, false);
+      const RenderShader* ps = unused ? nullptr : LoadShader(rec->ps, true);
       if (io.ok && vs && (ps || !rec->ps) && (!has_gs || gs_)) {
         desc.pipelineLayout = layout_;
         desc.vertexShader = vs;
@@ -1263,7 +1272,7 @@ class PipelineWarmer {
         desc.inputSlots = slots.data();
         desc.inputSlotsCount = uint32_t(slots.size());
         RenderSpecConstant specs[2];
-        desc.specConstantsCount = SpecConstants(spec.value, specs);
+        desc.specConstantsCount = SpecConstants(spec.value, pixel_scale_, specs);
         desc.specConstants = specs;
         pipeline = device_->createGraphicsPipeline(desc);
       }
@@ -1286,6 +1295,7 @@ class PipelineWarmer {
   RenderDevice* device_ = nullptr;
   const RenderPipelineLayout* layout_ = nullptr;
   const RenderShader* gs_ = nullptr;
+  float pixel_scale_ = 1.0f;
   std::string spirv_dir_;
   FILE* file_ = nullptr;
   std::mutex mutex_;
@@ -1869,7 +1879,21 @@ struct Backend::Impl {
   // Render scale: target sizes and coordinates in host texels (rounded edges, so neighbouring
   // rects stay adjacent). 1 when off.
   float rs = 1.0f;
-  static uint32_t Sz(uint32_t v, float s) { return s == 1.0f ? v : std::max(1u, uint32_t(std::lround(v * s))); }
+  // The scale at start-up: warm-up records and earlier runs' pipeline keys are for it.
+  float warm_scale = 1.0f;
+  // After a render scale switch the whole scene needs new pipelines at once. Until this time they
+  // compile in the background even with --gtav_native_async_pipelines off, and frames that lose
+  // draws to them show the old scale's last complete frame for as long as it takes (HoldFront),
+  // not only --gtav_native_hold_max_frames: the picture pauses, then comes back at the new scale.
+  static constexpr auto kRescaleWindow = std::chrono::seconds(15);
+  std::chrono::steady_clock::time_point rescale_until{};
+  bool Rescaling() const { return std::chrono::steady_clock::now() < rescale_until; }
+  // The frame of the last switch (0: none). It and the next are held too: their effects can still
+  // read the guest memory of dropped resolves (SetRenderScale).
+  uint64_t rescale_frame = 0;
+  // Full-width single-sampled targets take the render scale (TargetScale), everything else 1.
+  float TargetScale(uint32_t msaa, uint32_t pitch) const { return rs != 1.0f && !msaa && pitch >= kFullWidth ? rs : 1.0f; }
+  static uint32_t Sz(uint32_t v, float s) { return ScaledSize(v, s); }
   static int32_t Sc(int32_t v, float s) { return s == 1.0f ? v : int32_t(std::lround(v * s)); }
   static RenderRect ScaleRect(const RenderRect& r, float s) {
     return s == 1.0f ? r : RenderRect(Sc(r.left, s), Sc(r.top, s), Sc(r.right, s), Sc(r.bottom, s));
@@ -2489,9 +2513,9 @@ struct Backend::Impl {
 
   bool Init(RenderDevice* dev) {
     device = dev;
-    rs = float(std::clamp(REXCVAR_GET(gtav_native_render_scale), 0.5, 1.0));
-    g_pixel_scale_inv = 1.0f / rs;
-    if (rs != 1.0f) REXLOG_INFO("[native] render scale {:.3f} (full-width targets)", rs);
+    rs = warm_scale = ClampRenderScale(REXCVAR_GET(gtav_native_render_scale));
+    if (rs != 1.0f)
+      REXLOG_INFO("[native] render scale {:.3f}: full-width targets at {}x{}", rs, Sz(kFullWidth, rs), Sz(kFullHeight, rs));
     upload.device = dev;
     for (auto& p : parked) p.upload.device = dev;
     RenderDescriptorSetBuilder set;
@@ -2677,7 +2701,8 @@ struct Backend::Impl {
     {
       std::string dir = REXCVAR_GET(gtav_native_spirv_dir);
       pipeline_warmer.Start(device, layout.get(), rect_gs ? rectlist_gs.get() : nullptr,
-                            ExeDir() / "shader_cache" / "pipelines.bin", dir.empty() ? DefaultSpirvDir() : dir);
+                            ExeDir() / "shader_cache" / "pipelines.bin", dir.empty() ? DefaultSpirvDir() : dir,
+                            warm_scale);
     }
     return blit_vs && blit_ps && rectlist_gs && depth_copy_pipeline;
   }
@@ -2800,18 +2825,23 @@ struct Backend::Impl {
     uint64_t key = uint64_t(base) | uint64_t(format) << 12 | uint64_t(depth) << 16 | uint64_t(pitch) << 17 |
                    uint64_t(msaa) << 31;
     auto& t = targets[key];
-    if (t.texture && t.height >= height) return &t;
+    const float scale = TargetScale(msaa, pitch);
+    if (t.texture && t.height >= height && t.scale == scale) return &t;
     // The guest never states a surface height. GTA V renders its 720p targets with predicated
     // tiling (EDRAM holds only a tile of them), but D3D-level draws arrive once for the whole
     // surface, so targets are full size: at least 720 lines, never limited by EDRAM.
     height = std::min(std::max({height, t.height, 720u}), kMaxTargetRows);
     // Grown targets keep their contents: GTA binds a taller color target with the scene's depth
     // (e.g. the fog pass), and recreating the depth empty let distant fog meshes cover everything.
+    // A target made at another render scale (switched from the menu) is made again at the new one,
+    // starting empty: the game redraws its full-width targets every frame, so at most that frame
+    // misses what it kept.
+    const bool rescaled = t.texture && t.scale != scale;
     std::unique_ptr<RenderTexture> old_texture;
     uint32_t old_width = t.width, old_height = t.height;
     if (t.texture && pending_clears.count(&t) && grow_list) FlushClears(grow_list, &t);
     if (t.texture) {
-      if (grow_logged_ < 32) {
+      if (!rescaled && grow_logged_ < 32) {
         grow_logged_++;
         REXLOG_INFO("[native] target {:03X} fmt {} depth {} pitch {} grows {} -> {} rows", base, format, depth, pitch,
                     t.height, height);
@@ -2836,13 +2866,13 @@ struct Backend::Impl {
     t.height = height;
     t.msaa = msaa;
     t.depth = depth;
-    t.scale = rs != 1.0f && !msaa && pitch >= 1280 ? rs : 1.0f;
+    t.scale = scale;
     RenderMultisampling ms(SampleCount(msaa));
     const uint32_t tw = Sz(t.width, t.scale), th = Sz(t.height, t.scale);
     t.texture = device->createTexture(depth ? RenderTextureDesc::DepthTarget(tw, th, t.format, ms)
                                             : RenderTextureDesc::ColorTarget(tw, th, t.format, ms));
     if (!depth && !msaa) ZeroTexture(grow_list, t.texture.get(), t.format, tw, th);
-    if (old_texture && grow_list) {
+    if (old_texture && grow_list && !rescaled) {
       Transition(grow_list, old_texture.get(), RenderTextureLayout::COPY_SOURCE);
       Transition(grow_list, t.texture.get(), RenderTextureLayout::COPY_DEST);
       RenderBox box(0, 0, int32_t(Sz(std::min(old_width, t.width), t.scale)),
@@ -3434,6 +3464,14 @@ struct Backend::Impl {
     uint32_t exp = (REXCVAR_GET(gtav_native_depth_clamp) ? 1u : 0u) | (REXCVAR_GET(gtav_native_lightvol_keep) ? 2u : 0u);
     return Hash(&k, sizeof(k), Hash(&exp, 4, layout_hash));
   }
+  // The render scale is part of a scaled pipeline (its pixel scale constant) but not of PipelineKey,
+  // which is the key of its warm-up record (records are specialized at the start-up scale). At the
+  // start-up scale the two keys are the same; other scales (switched from the menu) mix it in.
+  uint64_t ScaledPipelineKey(uint64_t key, uint32_t spec, float pixel_scale) const {
+    if (!(spec & kSpecScaled) || pixel_scale == warm_scale) return key;
+    const uint32_t bits = std::bit_cast<uint32_t>(pixel_scale);
+    return Hash(&bits, sizeof(bits), key);
+  }
   static uint64_t LayoutHash(const vertex_layout::HostLayout& vl) {
     uint64_t h = 0;
     for (uint32_t i = 0; i < vl.element_count; i++) {
@@ -3466,10 +3504,12 @@ struct Backend::Impl {
     return m;
   }
 
+  // `key`: ScaledPipelineKey; `record_key`: its PipelineKey (the warm-up record's).
   RenderPipeline* Pipeline(uint64_t key, RenderShader* vs, RenderShader* ps, const vertex_layout::HostLayout& vl,
                            RenderTarget* const color[4], uint32_t count, RenderTarget* depth, const uint8_t* r,
                            RenderPrimitiveTopology topology, uint32_t spec, bool rect_list, uint32_t diag,
-                           bool colorless, uint64_t vs_hash, uint64_t ps_hash) {
+                           bool colorless, uint64_t vs_hash, uint64_t ps_hash, float pixel_scale,
+                           uint64_t record_key) {
     pipeline_failed = false;
     auto it = pipelines.find(key);
     if (it != pipelines.end()) return it->second.get();
@@ -3595,26 +3635,29 @@ struct Backend::Impl {
     desc.inputSlotsCount = uint32_t(slots.size());
     RenderSpecConstant sc(0, spec);
     RenderSpecConstant scs[2];
-    desc.specConstantsCount = SpecConstants(spec, scs);
+    desc.specConstantsCount = SpecConstants(spec, pixel_scale, scs);
     desc.specConstants = scs;
     // Warm-up records: only pipelines whose shaders are the SPIR-V files of their hashes. Not while
     // the pixel shader is still being translated: the draw then goes out depth-only under the same
     // key, and a record of that (ps 0) made every later run draw those surfaces unlit (grey world).
+    // Records hold no render scale (PipelineWarmer::Start): a scaled pipeline first made at another
+    // scale than the start-up one is recorded under its scale-free key, ready for the next start at
+    // the scale now chosen, and the warmed ones (start-up scale) are taken only at that scale.
     if (vs && ps != diag_flat_ps.get() && !TileOverride(ps_hash) && (ps || !ps_hash)) {
       PipelineBytesWriter w;
       uint8_t has_gs = desc.geometryShader != nullptr;
       PipelineFields(w, desc, elements, slots, sc, has_gs);
-      if (pipeline_warmer.Active()) {
+      if (pipeline_warmer.Active() && key == record_key) {
         bool busy = false;
         auto warmed = pipeline_warmer.Take(key, w.out, REXCVAR_GET(gtav_native_pipeline_wait_ms) - pipeline_wait_ms,
                                            &pipeline_wait_ms, &busy);
         if (warmed) return (pipelines[key] = std::move(warmed)).get();
         if (busy) return nullptr;
       }
-      pipeline_warmer.Note(key, vs_hash, ps ? ps_hash : 0, w.out);
+      pipeline_warmer.Note(record_key, vs_hash, ps ? ps_hash : 0, w.out);
     }
     stat_pipelines_created++;
-    if (REXCVAR_GET(gtav_native_async_pipelines) && !dumping) {
+    if ((REXCVAR_GET(gtav_native_async_pipelines) || Rescaling()) && !dumping) {
       auto job = std::make_shared<PipelineJob>();
       job->elements = std::move(elements);
       job->slots = std::move(slots);
@@ -3622,7 +3665,7 @@ struct Backend::Impl {
       job->desc = desc;
       job->desc.inputElements = job->elements.data();
       job->desc.inputSlots = job->slots.data();
-      job->desc.specConstantsCount = SpecConstants(spec, job->specs);
+      job->desc.specConstantsCount = SpecConstants(spec, pixel_scale, job->specs);
       job->desc.specConstants = job->specs;
       pending_pipelines[key] = job;
       pipeline_compiler.Enqueue(device, job);
@@ -4318,7 +4361,8 @@ struct Backend::Impl {
       std::memcpy(&sc[140 + 4 * i], v, sizeof(v));
     }
     uint32_t spec = (regs::Read(r, regs::RB_COLORCONTROL) & 8) ? 2u : 0u;
-    if ((count ? color[0]->scale : depth ? depth->scale : 1.0f) != 1.0f) spec |= kSpecScaled;
+    const float target_scale = count ? color[0]->scale : depth ? depth->scale : 1.0f;
+    if (target_scale != 1.0f) spec |= kSpecScaled;
 
     // Vertex streams.
     const LayoutMemo& decl = Layout(d);
@@ -4445,10 +4489,12 @@ struct Backend::Impl {
 
     uint32_t diag = count ? DiagFor(d.vs_hash, d.ps_hash) : kDiagOff;
     if (diag == kDiagFlat || diag == kDiagFlatDepthAlways) ps = diag_flat_ps.get();
-    uint64_t pkey = PipelineKey(d, decl.layout_hash, bind_color, bind_count, depth, r, topo.topology, spec, diag, colorless);
+    const uint64_t record_key =
+        PipelineKey(d, decl.layout_hash, bind_color, bind_count, depth, r, topo.topology, spec, diag, colorless);
+    const uint64_t pkey = ScaledPipelineKey(record_key, spec, target_scale);
     RenderPipeline* pipeline =
         Pipeline(pkey, vs, ps, vl, bind_color, bind_count, depth, r, topo.topology, spec, d.primitive == 8, diag, colorless,
-                 d.vs_hash, d.ps_hash);
+                 d.vs_hash, d.ps_hash, target_scale, record_key);
     if (!pipeline) {
       stat_skipped++;
       if (!pipeline_failed) NoteLost(lost_pipeline, "pipeline", d, r);  // (a failed one is not held for)
@@ -4644,10 +4690,12 @@ struct Backend::Impl {
     uint32_t nvp = std::max(bind_count, 1u);
     RenderRect scissor(0, 0, int32_t(w), int32_t(h));
     if (REXCVAR_GET(gtav_native_scissor)) scissor = GuestScissor(r, w, h);
-    if (const float ts = count ? color[0]->scale : depth->scale; ts != 1.0f) {
-      vp = ScaleViewport(vp, ts);
-      scissor = ScaleRect(scissor, ts);
+    if (target_scale != 1.0f) {
+      vp = ScaleViewport(vp, target_scale);
+      scissor = ScaleRect(scissor, target_scale);
     }
+    // An occlusion query counts the samples of the target its draws went into (FrameComplete).
+    if (active_query >= 0) query_records[slot][size_t(active_query)].scale = target_scale;
     if (ds.viewports != nvp || std::memcmp(&ds.vp, &vp, sizeof(vp)) != 0 ||
         std::memcmp(&ds.scissor, &scissor, sizeof(scissor)) != 0) {
       RenderViewport vps[4] = {vp, vp, vp, vp};
@@ -4898,8 +4946,9 @@ struct Backend::Impl {
   void WriteDepthPack(RenderCommandList* list, RenderTarget* src, uint32_t base, const uint32_t* words, uint32_t dw,
                       uint32_t dh, uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t px, uint32_t py) {
     const float s = src->scale;
+    const uint64_t shape_seed = s == 1.0f ? dw : dw | uint64_t(std::bit_cast<uint32_t>(s)) << 32;  // as Resolve
     uint64_t variant = uint64_t(base) | uint64_t(uint32_t(RenderFormat::R8G8B8A8_UNORM) & 0xFF) << 32 |
-                       uint64_t(1) << 40 | uint64_t(Hash(&dw, 4, dh) & 0x3FFFFF) << 41 | uint64_t(s != 1.0f) << 63;
+                       uint64_t(1) << 40 | uint64_t(Hash(&shape_seed, 8, dh) & 0x3FFFFF) << 41 | uint64_t(s != 1.0f) << 63;
     auto& dst = resolved[variant];
     auto& variants = resolved_by_address[base];
     if (std::find(variants.begin(), variants.end(), variant) == variants.end()) variants.push_back(variant);
@@ -5126,6 +5175,7 @@ struct Backend::Impl {
   static constexpr uint32_t kMaxQueries = 1024;
   struct QueryRecord {
     uint32_t query, serial;  // serial 0: the query never ended in this frame
+    float scale = 1.0f;      // render scale of the target its draws went into
   };
   std::unique_ptr<RenderQueryPool> query_pools[Backend::kFramesInFlight];
   std::vector<QueryRecord> query_records[Backend::kFramesInFlight];
@@ -5193,6 +5243,76 @@ struct Backend::Impl {
       for (auto*& c : bound_color) c = nullptr;
       bound_depth = nullptr;
       bound_fb = nullptr;
+    }
+  }
+
+  // --gtav_native_render_scale switched (the settings menu: the cvar is live), at the start of a
+  // frame. Targets take the new scale as the frame asks for them (Target) and resolve destinations
+  // follow their source, so they need nothing here. Destinations resolved at the old scale are
+  // dropped: their GPU objects and descriptors go through this frame's deferred frees (frames in
+  // flight may still sample them). Until the game resolves one again, mostly later in the same
+  // frame, fetches of it read guest memory: one frame of stale effects at most. The new scale's
+  // pipelines compile in the background meanwhile, the last complete frame held (rescale_until).
+  void SetRenderScale(float scale) {
+    REXLOG_INFO("[native] render scale {:.3f} -> {:.3f}: full-width targets at {}x{}", rs, scale,
+                Sz(kFullWidth, scale), Sz(kFullHeight, scale));
+    rs = scale;
+    rescale_until = std::chrono::steady_clock::now() + kRescaleWindow;
+    rescale_frame = frame;
+    uint32_t dropped = 0;
+    for (auto it = resolved.begin(); it != resolved.end();) {
+      if (it->second.scale == 1.0f || it->second.scale == scale) {
+        ++it;
+        continue;
+      }
+      RetireResolved(it->second);
+      it = resolved.erase(it);
+      dropped++;
+    }
+    if (!dropped) return;
+    for (auto it = resolved_by_address.begin(); it != resolved_by_address.end();) {
+      auto& v = it->second;
+      v.erase(std::remove_if(v.begin(), v.end(), [&](uint64_t k) { return !resolved.count(k); }), v.end());
+      it = v.empty() ? resolved_by_address.erase(it) : std::next(it);
+    }
+    for (auto it = resolved_depth.begin(); it != resolved_depth.end();)
+      it = resolved.count(it->second) ? std::next(it) : resolved_depth.erase(it);
+    // An address whose latest variant was dropped falls back to the newest one it still has.
+    for (auto it = resolved_latest.begin(); it != resolved_latest.end();) {
+      if (resolved.count(it->second)) {
+        ++it;
+        continue;
+      }
+      uint64_t newest = 0, serial = 0;
+      if (auto v = resolved_by_address.find(it->first); v != resolved_by_address.end())
+        for (uint64_t k : v->second)
+          if (auto r = resolved.find(k); r != resolved.end() && r->second.serial > serial)
+            newest = k, serial = r->second.serial;
+      if (serial) {
+        it->second = newest;
+        ++it;
+      } else {
+        it = resolved_latest.erase(it);
+      }
+    }
+    REXLOG_INFO("[native] render scale: {} resolve destinations of the old scale dropped", dropped);
+  }
+
+  // A resolve destination's GPU objects and descriptors, released through the frame's deferred frees.
+  void RetireResolved(ResolvedTexture& r) {
+    for (auto& [key, sub] : r.subresource_targets) {
+      if (sub.second) dead_framebuffers.push_back(std::move(sub.second));
+      if (sub.first) dead_views.push_back(std::move(sub.first));
+    }
+    if (r.framebuffer) dead_framebuffers.push_back(std::move(r.framebuffer));
+    if (r.discard_framebuffer) dead_framebuffers.push_back(std::move(r.discard_framebuffer));
+    if (r.view) dead_views.push_back(std::move(r.view));
+    if (r.cube_view) dead_views.push_back(std::move(r.cube_view));
+    if (r.descriptor) pending_free_descriptors.push_back(r.descriptor);
+    if (r.cube_descriptor) pending_free_descriptors.push_back(r.cube_descriptor);
+    if (r.texture) {
+      layouts.erase(r.texture.get());
+      dead_textures.push_back(std::move(r.texture));
     }
   }
 
@@ -5442,6 +5562,7 @@ struct Backend::Impl {
   std::unique_ptr<RenderTexture> held;
   std::unique_ptr<RenderTextureView> held_view;
   uint32_t held_descriptor = 0, held_width = 0, held_height = 0, held_frames = 0, held_run = 0;
+  float held_scale = 0.0f;
   bool hold_spent = false;  // the hold ran out during this run of lost frames: live frames until a complete one
   RenderFormat held_format = RenderFormat::UNKNOWN;
   bool held_valid = false;
@@ -5455,8 +5576,9 @@ struct Backend::Impl {
     // to show one live frame and hold again: 60 frozen, 1 live, a frame a second for as long as the
     // compile took.) Phones hold for half a second, desktops for one.
     if (!lost) hold_spent = false;
-    if (lost && held_valid && !hold_spent && held_run >= uint32_t(std::max(1, REXCVAR_GET(gtav_native_hold_max_frames))))
-      hold_spent = true;
+    // After a render scale switch: held until the new scale's pipelines are all there (Rescaling).
+    const uint32_t max_hold = Rescaling() ? ~0u : uint32_t(std::max(1, REXCVAR_GET(gtav_native_hold_max_frames)));
+    if (lost && held_valid && !hold_spent && held_run >= max_hold) hold_spent = true;
     if (lost && held_valid && !hold_spent) {
       held_run++;
       if (++held_frames <= 10 || held_frames % 100 == 0)
@@ -5465,17 +5587,23 @@ struct Backend::Impl {
       return held.get();
     }
     held_run = 0;
-    if (!held || held_width != front.width || held_height != front.height || held_format != front.format) {
+    if (!held || held_width != front.width || held_height != front.height || held_format != front.format ||
+        held_scale != front.scale) {
       if (held) {
+        // Frames in flight may still show it (after a render scale switch they do): the texture, its
+        // view and its descriptor are released once they completed; the new copy gets a new one.
         layouts.erase(held.get());
         dead_textures.push_back(std::move(held));
+        dead_views.push_back(std::move(held_view));
+        if (held_descriptor) pending_free_descriptors.push_back(held_descriptor);
+        held_descriptor = 0;
       }
       held = device->createTexture(
           RenderTextureDesc::Texture2D(Sz(front.width, front.scale), Sz(front.height, front.scale), 1, front.format));
       held_view = held->createTextureView(RenderTextureViewDesc::Texture2D(front.format));
       if (!held_descriptor) held_descriptor = AllocDescriptor();
       texture_set->setTexture(held_descriptor, held.get(), RenderTextureLayout::SHADER_READ, held_view.get());
-      held_width = front.width, held_height = front.height, held_format = front.format;
+      held_width = front.width, held_height = front.height, held_format = front.format, held_scale = front.scale;
     }
     Transition(list, front.texture.get(), RenderTextureLayout::COPY_SOURCE);
     Transition(list, held.get(), RenderTextureLayout::COPY_DEST);
@@ -5554,8 +5682,11 @@ struct Backend::Impl {
     }
     uint32_t shape[3] = {dh, mips, layers};
     const float s = src->scale;  // the destination keeps the source's render scale
+    // (A scale switch drops the old scale's destinations, SetRenderScale; the scale is in the key
+    // all the same, so a destination is never reused at another size.)
+    const uint64_t shape_seed = s == 1.0f ? dw : dw | uint64_t(std::bit_cast<uint32_t>(s)) << 32;
     uint64_t variant = uint64_t(base) | uint64_t(uint32_t(dst_format) & 0xFF) << 32 | uint64_t(shader_copy) << 40 |
-                       uint64_t(Hash(shape, sizeof(shape), dw) & 0x3FFFFF) << 41 | uint64_t(s != 1.0f) << 63;
+                       uint64_t(Hash(shape, sizeof(shape), shape_seed) & 0x3FFFFF) << 41 | uint64_t(s != 1.0f) << 63;
     auto& dst = resolved[variant];
     resolved_latest[base] = variant;
     auto& variants = resolved_by_address[base];
@@ -5825,6 +5956,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.slot_generation++;
   s.EvictTextures();
   s.EvictRectCache();
+  // --gtav_native_render_scale is live (the settings menu): a new value takes effect from this frame.
+  if (const float scale = ClampRenderScale(REXCVAR_GET(gtav_native_render_scale)); scale != s.rs) s.SetRenderScale(scale);
   s.InvalidateDrawState();
   s.prof = {};
   s.prof.on = f.index % 8 == 0;
@@ -6000,7 +6133,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
       uint32_t none[6] = {};
       s.DumpTexture(list, r->descriptor, uint32_t(r->format), r->width, r->height, 0xFFFF0000, 0xF0F0F0, none);
     }
-    if (RenderTexture* held = s.HoldFront(list, *r, lost, front_descriptor)) return held;
+    const bool settling = s.rescale_frame && s.frame - s.rescale_frame < 2;  // just switched render scale
+    if (RenderTexture* held = s.HoldFront(list, *r, lost || settling, front_descriptor)) return held;
     *front_descriptor = r->descriptor;
     return r->texture.get();
   }
@@ -6063,10 +6197,15 @@ void Backend::FrameComplete(uint32_t slot) {
     RenderQueryPool* pool = impl_->query_pools[slot].get();
     pool->queryResults();
     const uint64_t* samples = pool->getResults();
-    for (size_t i = 0; i < records.size(); i++)
-      if (records[i].serial)  // in guest pixels (most queries draw into scaled targets)
-        PublishQueryResult(records[i].query, records[i].serial,
-                           impl_->rs == 1.0f ? samples[i] : uint64_t(double(samples[i]) / (impl_->rs * impl_->rs)));
+    // In guest pixels: a target at render scale s has s^2 samples per guest pixel. A draw that
+    // passed some samples never rounds down to none (above 1x a sliver of a few samples would).
+    for (size_t i = 0; i < records.size(); i++) {
+      if (!records[i].serial) continue;
+      const double s = records[i].scale;
+      uint64_t n = samples[i];
+      if (s != 1.0 && n) n = std::max<uint64_t>(1, uint64_t(std::llround(double(n) / (s * s))));
+      PublishQueryResult(records[i].query, records[i].serial, n);
+    }
     records.clear();
   }
   p.upload.Reset();

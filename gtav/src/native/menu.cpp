@@ -6,6 +6,7 @@
 #include "touch_controls.h"
 
 #include "paths.h"
+#include "render_scale.h"
 
 #include <imgui.h>
 #include <rex/cvar.h>
@@ -13,7 +14,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -41,6 +45,7 @@ float g_scale = 1.0f;
 // Every setting the menu shows, by cvar name. Saved to gtav_settings.ini as name=value.
 constexpr const char* kSettings[] = {
     "gtav_fps_limit",
+    "gtav_native_render_scale",
     "gtav_native_vsync",
     "gtav_native_fps",
     "gtav_native_tile_penumbra_all",
@@ -53,14 +58,153 @@ constexpr const char* kSettings[] = {
 
 std::filesystem::path SettingsPath() { return ExeDir() / "gtav_settings.ini"; }
 
+// Resolution (--gtav_native_render_scale). Desktops switch at once; phones keep the new value for
+// the next start: every scaled pipeline is built again for a new scale (minutes of Metal compiles
+// on an iPhone), which the warm-up at start does while the game loads.
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+constexpr bool kLiveResolution = false;
+#else
+constexpr bool kLiveResolution = true;
+#endif
+std::string g_pending_scale;  // phones: the value saved for the next start ("": none)
+
 void SaveSettings() {
   std::ofstream out(SettingsPath());
   out << "# GTA V native renderer settings (Esc menu). name=value, applied over the command line.\n";
-  for (const char* name : kSettings) out << name << '=' << rex::cvar::GetFlagByName(name) << '\n';
+  for (const char* name : kSettings) {
+    const bool pending = !g_pending_scale.empty() && std::strcmp(name, "gtav_native_render_scale") == 0;
+    out << name << '=' << (pending ? g_pending_scale : rex::cvar::GetFlagByName(name)) << '\n';
+  }
 }
 
 bool GetBool(const char* name) { return rex::cvar::GetFlagByName(name) == "true"; }
 void SetBool(const char* name, bool value) { rex::cvar::SetFlagByName(name, value ? "true" : "false"); }
+
+// The render scale in effect (as the backend clamps it), and the one the menu shows: on phones a
+// value saved for the next start.
+float RenderScale() {
+  const std::string value = rex::cvar::GetFlagByName("gtav_native_render_scale");
+  return value.empty() ? 1.0f : ClampRenderScale(std::strtod(value.c_str(), nullptr));
+}
+float ShownRenderScale() {
+  return g_pending_scale.empty() ? RenderScale() : ClampRenderScale(std::strtod(g_pending_scale.c_str(), nullptr));
+}
+
+std::string ResolutionLabel(float scale) {
+  char text[64];
+  std::snprintf(text, sizeof(text), "%u x %u (%d%%)", ScaledSize(kFullWidth, scale), ScaledSize(kFullHeight, scale),
+                int(std::lround(scale * 100.0f)));
+  return text;
+}
+
+// Multiples of the console's 1280x720 the menu offers (up to kMaxRenderScale).
+constexpr double kResolutionScales[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0};
+
+// Returns true when the setting changed.
+bool ResolutionControl(uint32_t w, uint32_t h) {
+  const float current = RenderScale(), shown = ShownRenderScale();
+  bool changed = false;
+  auto set = [&](float scale) {
+    char value[32];
+    std::snprintf(value, sizeof(value), "%.3f", double(scale));
+    if (kLiveResolution)
+      rex::cvar::SetFlagByName("gtav_native_render_scale", value);
+    else
+      g_pending_scale = scale == current ? std::string() : std::string(value);
+    changed = true;
+  };
+  ImGui::SetNextItemWidth(260.0f * g_scale);
+  if (ImGui::BeginCombo("Resolution", ResolutionLabel(shown).c_str())) {
+    if (kLiveResolution && w && h) {
+      // The window's own size: at least one rendered pixel per window pixel in both directions
+      // (the picture is stretched to the window).
+      const float fit = ClampRenderScale(std::max(double(w) / kFullWidth, double(h) / kFullHeight));
+      if (ImGui::Selectable(("Match window: " + ResolutionLabel(fit)).c_str(), false) && fit != shown) set(fit);
+      ImGui::Separator();
+    }
+    for (double option : kResolutionScales) {
+      if (option > kMaxRenderScale) continue;
+      const float scale = ClampRenderScale(option);
+      const bool selected = scale == shown;
+      std::string label = ResolutionLabel(scale);
+      if (option == 1.0) label += ", the console's";
+      if (ImGui::Selectable(label.c_str(), selected) && !selected) set(scale);
+      if (selected) ImGui::SetItemDefaultFocus();
+    }
+    ImGui::EndCombo();
+  }
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip("%s", kLiveResolution
+                                ? "The resolution the game renders at; 100% is the console's 1280 x 720.\n"
+                                  "Above the window's size the picture is supersampled (sharper, less shimmer).\n"
+                                  "Higher costs GPU time and memory. The first switch to a resolution builds its\n"
+                                  "GPU pipelines: the picture pauses for a few seconds."
+                                : "The resolution the game renders at; 100% is the console's 1280 x 720, lower is "
+                                  "faster.\nTakes effect the next time the game starts.");
+  if (!kLiveResolution && !g_pending_scale.empty())
+    ImGui::TextDisabled("Resolution: takes effect the next time the game starts.");
+  return changed;
+}
+
+// Frame-rate limit (--gtav_fps_limit): 30 is the game's own limiter, 0 none.
+constexpr int kFpsPresets[] = {30, 60, 75, 90, 120, 144, 165, 240, 0};
+constexpr int kMinCustomFps = 20, kMaxCustomFps = 360;
+bool g_custom_fps = false;  // "Custom" picked: its slider stays up while the value is a preset one
+
+std::string FpsLabel(int fps) {
+  if (fps == 30) return "30 (the game's own limiter)";
+  if (fps <= 0) return "Uncapped";
+  return std::to_string(fps);
+}
+
+// Returns true when the setting changed.
+bool FrameRateControl() {
+  const int limit = std::max(0, std::atoi(rex::cvar::GetFlagByName("gtav_fps_limit").c_str()));
+  if (std::find(std::begin(kFpsPresets), std::end(kFpsPresets), limit) == std::end(kFpsPresets)) g_custom_fps = true;
+  bool changed = false;
+  auto set = [&](int fps) {
+    if (fps == limit) return;
+    rex::cvar::SetFlagByName("gtav_fps_limit", std::to_string(fps));
+    changed = true;
+  };
+  const std::string preview =
+      !g_custom_fps ? FpsLabel(limit) : limit > 0 ? "Custom: " + std::to_string(limit) + " fps" : "Custom: uncapped";
+  ImGui::SetNextItemWidth(260.0f * g_scale);
+  if (ImGui::BeginCombo("Frame rate limit", preview.c_str())) {
+    for (int fps : kFpsPresets) {
+      const bool selected = !g_custom_fps && fps == limit;
+      if (ImGui::Selectable(FpsLabel(fps).c_str(), selected)) {
+        g_custom_fps = false;
+        set(fps);
+      }
+      if (selected) ImGui::SetItemDefaultFocus();
+    }
+    if (ImGui::Selectable("Custom", g_custom_fps)) {
+      g_custom_fps = true;
+      set(limit <= 0 ? 60 : std::clamp(limit, kMinCustomFps, kMaxCustomFps));
+    }
+    if (g_custom_fps) ImGui::SetItemDefaultFocus();
+    ImGui::EndCombo();
+  }
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip("30: the game's own limiter, as on the console. Other rates are paced here instead;\n"
+                      "with VSync on, the display's refresh rate caps them too.\n"
+                      "Custom: any rate from %d to %d, e.g. a few fps under a variable-refresh display's maximum.",
+                      kMinCustomFps, kMaxCustomFps);
+  if (g_custom_fps) {
+    // A pad or arrow keys move a slider by 1% of its range: - and + step by one (D-pad + A).
+    int fps = std::clamp(limit, kMinCustomFps, kMaxCustomFps);
+    ImGui::SetNextItemWidth(180.0f * g_scale);
+    if (ImGui::SliderInt("##custom_fps", &fps, kMinCustomFps, kMaxCustomFps, "%d fps")) set(fps);
+    ImGui::SameLine();
+    if (ImGui::Button(" - ##custom_fps") && fps > kMinCustomFps) set(fps - 1);
+    ImGui::SameLine();
+    if (ImGui::Button(" + ##custom_fps") && fps < kMaxCustomFps) set(fps + 1);
+    ImGui::SameLine();
+    ImGui::TextUnformatted("Custom limit");
+  }
+  return changed;
+}
 
 // Presets: the two ends of the trade-off. "Best image" draws everything exactly as soon as it
 // appears (new pipelines are built on the spot, a short hitch the first time an effect shows up)
@@ -88,10 +232,12 @@ void ApplyPreset(bool best) {
   // the phone less and throttles later); "Max performance" runs uncapped.
   rex::cvar::SetFlagByName("gtav_fps_limit", best ? "30" : "0");
   SetBool("gtav_native_vsync", best);
+  g_custom_fps = false;
 #else
   if (!best) {
     rex::cvar::SetFlagByName("gtav_fps_limit", "0");
     SetBool("gtav_native_vsync", false);
+    g_custom_fps = false;
   }
 #endif
   SaveSettings();
@@ -141,7 +287,7 @@ ImGuiKey ToImGui(Key key) {
   return ImGuiKey_None;
 }
 
-void Build(uint32_t fps, double frame_ms) {
+void Build(uint32_t w, uint32_t h, uint32_t fps, double frame_ms) {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
   // Centred: the screen's sides are under the rounded corners and the notch.
   const ImVec2 display = ImGui::GetIO().DisplaySize;
@@ -155,7 +301,11 @@ void Build(uint32_t fps, double frame_ms) {
     ImGui::End();
     return;
   }
-  ImGui::Text("%u fps  (%.1f ms per frame)", fps, frame_ms);
+  {
+    const float scale = RenderScale();
+    ImGui::Text("%u fps  (%.1f ms per frame)   rendering at %u x %u", fps, frame_ms, ScaledSize(kFullWidth, scale),
+                ScaledSize(kFullHeight, scale));
+  }
   ImGui::Separator();
 
   ImGui::TextUnformatted("Preset");
@@ -166,15 +316,6 @@ void Build(uint32_t fps, double frame_ms) {
   ImGui::Separator();
 
   bool changed = false;
-  int limit = std::atoi(rex::cvar::GetFlagByName("gtav_fps_limit").c_str());
-  int choice = limit == 30 ? 0 : limit == 60 ? 1 : limit <= 0 ? 2 : 3;
-  const char* limits[] = {"30 (the game's own limiter)", "60", "Uncapped", "Custom (command line)"};
-  ImGui::SetNextItemWidth(260.0f * g_scale);
-  if (ImGui::Combo("Frame rate limit", &choice, limits, choice == 3 ? 4 : 3) && choice < 3) {
-    rex::cvar::SetFlagByName("gtav_fps_limit", choice == 0 ? "30" : choice == 1 ? "60" : "0");
-    changed = true;
-  }
-
   auto check = [&](const char* label, const char* name, const char* help) {
     bool v = GetBool(name);
     if (ImGui::Checkbox(label, &v)) {
@@ -183,6 +324,9 @@ void Build(uint32_t fps, double frame_ms) {
     }
     if (help && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", help);
   };
+  ImGui::TextUnformatted("Graphics");
+  changed |= ResolutionControl(w, h);
+  changed |= FrameRateControl();
   check("VSync", "gtav_native_vsync", "Wait for the display refresh: no tearing, fps capped at the refresh rate.");
   check("FPS counter", "gtav_native_fps", "Frames per second in the top-left corner.");
   ImGui::Separator();
@@ -294,7 +438,7 @@ ImDrawData* Frame(uint32_t w, uint32_t h, uint32_t fps, double frame_ms) {
     io.Fonts->GetTexDataAsRGBA32(&pixels, &fw, &fh);
   }
   ImGui::NewFrame();
-  if (g_open) Build(fps, frame_ms);
+  if (g_open) Build(w, h, fps, frame_ms);
   if (touch_overlay) touch::Draw(ImGui::GetForegroundDrawList(), float(w), float(h));
   ImGui::Render();
   ImDrawData* data = ImGui::GetDrawData();

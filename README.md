@@ -170,6 +170,22 @@ Rough numbers measured during development; your hardware will differ.
 Phones get faster after the first session: compiled pipelines are cached, so a new effect stutters
 only the first time it appears. Phones throttle when hot: play unplugged, or out of a case.
 
+## Settings
+
+Esc in game (or RB + Back on a controller) opens the settings menu. Its **Graphics** section has:
+
+- **Resolution**: the resolution the game renders at, from 50% to 300% of the console's 1280x720
+  (150% = 1920x1080, 200% = 2560x1440, 300% = 3840x2160). **Match window** picks the size of your
+  window. Above your window's size the picture is supersampled. The first switch to a resolution
+  pauses the picture for a few seconds while its GPU pipelines are built. Phones go from 50% to
+  100% (default 75%), and a change applies the next time the game starts.
+- **Frame rate limit**: 30 is the game's own limiter, as on the console. 60, 75, 90, 120, 144, 165
+  and 240, **Uncapped**, or **Custom** (20-360) pace the game here instead. With VSync on, your
+  display's refresh rate caps it too.
+
+Choices are saved to `gtav_settings.ini` next to the game and applied at every start, over the
+command-line options of the same names (`--gtav_native_render_scale=1.5`, `--gtav_fps_limit=120`).
+
 ## Troubleshooting
 
 - **Setup says files differ from a known good dump**: your ISO or TU is damaged or modified.
